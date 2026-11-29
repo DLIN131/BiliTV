@@ -29,10 +29,14 @@ import com.bilitv.app.Session
 import com.bilitv.app.net.BiliApi
 import com.bilitv.app.net.Http
 import com.bilitv.app.net.PlayInfo
+import com.bilitv.app.net.Stream
 import com.bilitv.app.net.VideoDetail
 import com.bilitv.app.ui.BiliTheme
 import com.bilitv.app.util.Fmt
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -49,7 +53,7 @@ class PlayerActivity : ComponentActivity() {
         private const val BOOST_SPEED = 2f
         /** 兩次 OK 間隔比這短就視為長按的自動重複（人手連按不會這麼快） */
         private const val AUTO_REPEAT_GAP_MS = 200L
-        private const val MAX_URL_ATTEMPTS = 3
+        private const val MAX_URL_ATTEMPTS = 5
 
         fun start(context: Context, bvid: String, cid: Long = 0L) {
             context.startActivity(
@@ -66,7 +70,13 @@ class PlayerActivity : ComponentActivity() {
 
     private var currentBvid = ""
     private var detail: VideoDetail? = null
+    /** 目前播放用的地址（一般 DASH，或相容模式的單檔 MP4） */
     private var info: PlayInfo? = null
+    /** 一般（DASH）的播放地址，相容模式下仍保留，讓使用者可以從畫質選單切回去 */
+    private var dashInfo: PlayInfo? = null
+    /** 目前串流探測後的線路（可連的排前面）；單檔 MP4 時 audioLines 為空 */
+    private var videoLines: List<String> = emptyList()
+    private var audioLines: List<String> = emptyList()
     private var currentCid = 0L
     private var currentCodec = AVC
     private var avcFallback = false
@@ -74,9 +84,10 @@ class PlayerActivity : ComponentActivity() {
     private var urlAttempt = 0
     /** DASH 全失敗後改用 html5 單檔 MP4 */
     private var compatMode = false
-    private var lastErrorReason = ""
 
     private var loadJob: Job? = null
+    /** 探測線路＋設定播放來源 */
+    private var sourceJob: Job? = null
     private var danmakuJob: Job? = null
     private var hintJob: Job? = null
     private var lastInteraction = 0L
@@ -102,26 +113,25 @@ class PlayerActivity : ComponentActivity() {
 
         override fun onPlayerError(error: PlaybackException) {
             val reason = MediaNet.describe(error)
-            lastErrorReason = reason
+            val position = player.currentPosition
             if (MediaNet.isNetworkError(error)) {
-                // 1) 換同一串流的備用線路（例如 CDN 節點回 403/503）
+                // 1) 換同一串流的下一條線路（例如 CDN 節點回 403/503）
                 if (urlAttempt < lineCount() - 1 && urlAttempt < MAX_URL_ATTEMPTS) {
                     urlAttempt++
-                    showHint("連線失敗，改用備用線路（$urlAttempt）")
-                    rebuild(player.currentPosition)
+                    showHint("連線失敗（$reason），改用備用線路 $urlAttempt")
+                    startPlayer(position)
                     return
                 }
                 // 2) 全部線路都失敗：改用相容模式（單檔 MP4，網址規則不同）
                 if (!compatMode) {
-                    switchToCompat(player.currentPosition)
+                    runSourceJob { enterCompat(position, reason) }
                     return
                 }
             }
             if (currentCodec != AVC && !avcFallback) {
                 // 電視盒子不一定支援 HEVC / AV1 硬解，自動退回 AVC
                 avcFallback = true
-                showHint("目前編碼無法播放，已改用 AVC")
-                rebuild(player.currentPosition)
+                load(position, "目前編碼無法播放，已改用 AVC")
                 return
             }
             ui.error = "播放失敗：$reason\n按 OK 鍵重試"
@@ -194,8 +204,10 @@ class PlayerActivity : ComponentActivity() {
         currentBvid = bvid
         detail = null
         info = null
+        dashInfo = null
         currentCid = 0L
         loadJob?.cancel()
+        sourceJob?.cancel()
         danmakuJob?.cancel()
         danmakuView.setData(emptyList())
         player.stop()
@@ -243,12 +255,15 @@ class PlayerActivity : ComponentActivity() {
         if (currentCid != 0L) reportProgress()
 
         loadJob?.cancel()
+        sourceJob?.cancel()
         danmakuJob?.cancel()
         danmakuView.setData(emptyList())
         player.stop()
         avcFallback = false
         urlAttempt = 0
         compatMode = false
+        info = null
+        dashInfo = null
         ui.pageIndex = index
         ui.subtitle = listOfNotNull(
             d.ownerName,
@@ -263,23 +278,20 @@ class PlayerActivity : ComponentActivity() {
             try {
                 val playInfo = BiliApi.playUrl(d.bvid, page.cid)
                 info = playInfo
+                dashInfo = playInfo
                 currentCid = page.cid
                 ui.qualities = playInfo.qualities
                 ui.quality = pickQuality(playInfo, Prefs.quality)
-                player.setMediaSource(buildSource(playInfo, ui.quality), startMs)
                 player.setPlaybackSpeed(ui.speed)
-                player.prepare()
-                player.playWhenReady = true
-                hint?.let { showHint(it) }
-                danmakuJob = launch {
+                danmakuJob = lifecycleScope.launch {
                     runCatching { BiliApi.danmaku(page.cid) }.onSuccess { danmakuView.setData(it) }
                 }
+                load(startMs, hint)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                ui.error = "取得播放地址失敗：${e.message}\n按 OK 鍵重試"
-            } finally {
                 ui.loading = false
+                ui.error = "取得播放地址失敗：${e.message}\n按 OK 鍵重試"
             }
         }
     }
@@ -289,89 +301,130 @@ class PlayerActivity : ComponentActivity() {
         return ids.firstOrNull { it <= preferred } ?: ids.lastOrNull() ?: 0
     }
 
-    private fun buildSource(info: PlayInfo, qn: Int): MediaSource {
-        val factory = ProgressiveMediaSource.Factory(dataSourceFactory)
-        if (info.videos.isEmpty()) {
-            if (info.durl.isEmpty()) throw IOException("沒有可用的播放地址")
-            currentCodec = AVC
-            return factory.createMediaSource(MediaItem.fromUri(pickUrl(info.durl)))
-        }
+    /** 依畫質與編碼偏好挑出 DASH 的影像串流 */
+    private fun chooseVideo(info: PlayInfo, qn: Int): Stream {
         val sameQuality = info.videos.filter { it.id == qn }.ifEmpty {
             val top = info.videos.maxOf { it.id }
             info.videos.filter { it.id == top }
         }
         val wantCodec = if (avcFallback) AVC else Prefs.codec
-        val video = sameQuality.firstOrNull { it.codecid == wantCodec }
+        return sameQuality.firstOrNull { it.codecid == wantCodec }
             ?: sameQuality.firstOrNull { it.codecid == AVC }
             ?: sameQuality.first()
+    }
+
+    /**
+     * 選好串流後先試連每條線路，把連得上的排前面。
+     * 回傳 null 表示可以播放，否則是全部線路都連不上的原因。
+     */
+    private suspend fun resolveLines(info: PlayInfo, qn: Int): String? = coroutineScope {
+        urlAttempt = 0
+        if (info.videos.isEmpty()) {
+            if (info.durl.isEmpty()) throw IOException("沒有可用的播放地址")
+            currentCodec = AVC
+            val lines = MediaNet.rank(info.durl, Http.REFERER)
+            videoLines = lines.urls
+            audioLines = emptyList()
+            return@coroutineScope lines.error
+        }
+        val video = chooseVideo(info, qn)
         currentCodec = video.codecid
-        val videoSource = factory.createMediaSource(MediaItem.fromUri(pickUrl(video.urls)))
-        val audio = info.audios.maxByOrNull { it.bandwidth } ?: return videoSource
-        val audioSource = factory.createMediaSource(MediaItem.fromUri(pickUrl(audio.urls)))
+        val audio = info.audios.maxByOrNull { it.bandwidth }
+        val v = async { MediaNet.rank(video.urls, Http.REFERER) }
+        val a = audio?.let { async { MediaNet.rank(it.urls, Http.REFERER) } }
+        val vLines = v.await()
+        val aLines = a?.await()
+        videoLines = vLines.urls
+        audioLines = aLines?.urls.orEmpty()
+        vLines.error?.let { "影像：$it" } ?: aLines?.error?.let { "音訊：$it" }
+    }
+
+    private fun buildSource(): MediaSource {
+        if (videoLines.isEmpty()) throw IOException("沒有可用的播放地址")
+        val factory = ProgressiveMediaSource.Factory(dataSourceFactory)
+        val videoSource = factory.createMediaSource(MediaItem.fromUri(videoLines[urlAttempt % videoLines.size]))
+        if (audioLines.isEmpty()) return videoSource
+        val audioSource = factory.createMediaSource(MediaItem.fromUri(audioLines[urlAttempt % audioLines.size]))
         return MergingMediaSource(videoSource, audioSource)
     }
 
-    /** 盡量避開 PCDN（mcdn）節點，它們在海外或部分網路常常很慢。 */
-    private fun pickUrl(urls: List<String>): String {
-        val (pcdn, normal) = urls.partition { it.contains("mcdn.bilivideo") || it.contains(".szbdyd.com") }
-        val ordered = normal + pcdn
-        return ordered[urlAttempt % ordered.size]
+    /** 用目前的線路（urlAttempt）開始播放，不重新探測 */
+    private fun startPlayer(positionMs: Long) {
+        try {
+            ui.error = null
+            player.setMediaSource(buildSource(), positionMs)
+            player.prepare()
+            player.playWhenReady = true
+        } catch (e: Exception) {
+            ui.error = "播放失敗：${e.message}\n按 OK 鍵重試"
+        }
     }
 
     /** 目前這個串流有幾條線路可以輪換 */
-    private fun lineCount(): Int {
-        val i = info ?: return 1
-        if (i.videos.isEmpty()) return i.durl.size.coerceAtLeast(1)
-        val v = i.videos.filter { it.id == ui.quality }.maxOfOrNull { it.urls.size } ?: 1
-        val a = i.audios.maxOfOrNull { it.urls.size } ?: 1
-        return maxOf(v, a, 1)
-    }
+    private fun lineCount(): Int = maxOf(videoLines.size, audioLines.size, 1)
 
-    /** DASH 全部線路失敗時，改抓 html5 單檔 MP4 再試一次 */
-    private fun switchToCompat(positionMs: Long) {
-        val d = detail ?: return
-        val cid = currentCid.takeIf { it != 0L } ?: return
-        compatMode = true
-        urlAttempt = 0
-        showHint("一般線路都連不上，改用相容模式播放")
-        loadJob?.cancel()
-        loadJob = lifecycleScope.launch {
+    /** 同一時間只跑一個「探測＋設定來源」的工作，新的會取消舊的 */
+    private fun runSourceJob(block: suspend CoroutineScope.() -> Unit) {
+        sourceJob?.cancel()
+        ui.error = null
+        sourceJob = lifecycleScope.launch {
             ui.loading = true
             try {
-                val compat = BiliApi.playUrlCompat(d.bvid, cid)
-                info = compat
-                ui.qualities = compat.qualities
-                ui.quality = compat.qualities.first().first
-                rebuild(positionMs)
+                block()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                ui.error = "播放失敗：$lastErrorReason\n相容模式也無法取得：${e.message}\n按 OK 鍵重試"
+                ui.error = "播放失敗：${e.message}\n按 OK 鍵重試"
             } finally {
-                ui.loading = false
+                if (isActive) ui.loading = false
             }
         }
     }
 
-    private fun rebuild(positionMs: Long) {
-        val i = info ?: return
-        try {
-            ui.error = null
-            player.setMediaSource(buildSource(i, ui.quality), positionMs)
-            player.prepare()
-            player.playWhenReady = true
-        } catch (e: Exception) {
-            ui.error = "播放失敗：${e.message}"
+    /** 探測線路後播放目前的 info；一般線路全部連不上就改用相容模式 */
+    private fun load(positionMs: Long, hint: String? = null) = runSourceJob {
+        val i = info ?: return@runSourceJob
+        val failure = resolveLines(i, ui.quality)
+        if (failure == null) {
+            startPlayer(positionMs)
+            hint?.let { showHint(it) }
+        } else if (!compatMode) {
+            enterCompat(positionMs, failure)
+        } else {
+            ui.error = "播放失敗：$failure\n按 OK 鍵重試"
         }
+    }
+
+    /** 一般線路都不能用時，改抓 html5 單檔 MP4 再試一次 */
+    private suspend fun enterCompat(positionMs: Long, reason: String) {
+        val d = detail ?: return
+        val cid = currentCid.takeIf { it != 0L } ?: return
+        compatMode = true
+        showHint("高畫質線路無法連線（$reason），改用相容模式", 8_000)
+        val compat = try {
+            BiliApi.playUrlCompat(d.bvid, cid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ui.error = "播放失敗：$reason\n相容模式也無法取得：${e.message}\n按 OK 鍵重試"
+            return
+        }
+        info = compat
+        // 相容模式的畫質用負數 id，和一般畫質區分；選單裡仍列出一般畫質，選了就再試一次
+        ui.qualities = compat.qualities.map { -it.first to it.second } + dashInfo?.qualities.orEmpty()
+        ui.quality = -compat.qualities.first().first
+        val failure = resolveLines(compat, ui.quality)
+        if (failure != null) {
+            ui.error = "播放失敗：$reason\n相容模式也連不上：$failure\n按 OK 鍵重試"
+            return
+        }
+        startPlayer(positionMs)
     }
 
     private fun retry() {
         if (detail == null) loadVideo(currentBvid)
         else if (info == null || currentCid != detail?.pages?.getOrNull(ui.pageIndex)?.cid) playPage(ui.pageIndex, 0L)
-        else {
-            urlAttempt++
-            rebuild(player.currentPosition)
-        }
+        else load(player.currentPosition)
     }
 
     private fun onEnded() {
@@ -414,11 +467,18 @@ class PlayerActivity : ComponentActivity() {
 
     private fun switchQuality(qn: Int) {
         ui.menuOpen = false
-        if (qn == ui.quality) return
+        if (qn == ui.quality || qn < 0) return
+        val name = ui.qualities.firstOrNull { it.first == qn }?.second ?: "$qn"
+        if (compatMode) {
+            // 從相容模式切回一般線路再試一次（失敗會再自動回到相容模式）
+            val dash = dashInfo ?: return
+            compatMode = false
+            info = dash
+            ui.qualities = dash.qualities
+        }
         Prefs.quality = qn
         ui.quality = qn
-        rebuild(player.currentPosition)
-        showHint("已切換至 ${ui.qualities.firstOrNull { it.first == qn }?.second ?: qn}")
+        load(player.currentPosition, "已切換至 $name")
     }
 
     private fun setSpeed(speed: Float) {
@@ -460,11 +520,11 @@ class PlayerActivity : ComponentActivity() {
         ui.controlsVisible = true
     }
 
-    private fun showHint(text: String) {
+    private fun showHint(text: String, durationMs: Long = 3_000) {
         ui.hint = text
         hintJob?.cancel()
         hintJob = lifecycleScope.launch {
-            delay(3_000)
+            delay(durationMs)
             ui.hint = null
         }
     }
