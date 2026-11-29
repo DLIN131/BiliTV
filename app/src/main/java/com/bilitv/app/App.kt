@@ -81,6 +81,11 @@ object Prefs {
         get() = sp.getInt("codec", 7)
         set(v) = sp.edit().putInt("codec", v).apply()
 
+    /** 上次播放成功的影片 CDN 節點，之後優先使用 */
+    var cdnHost: String
+        get() = sp.getString("cdn_host", "").orEmpty()
+        set(v) = sp.edit().putString("cdn_host", v).apply()
+
     var danmaku: Boolean
         get() = sp.getBoolean("danmaku", true)
         set(v) = sp.edit().putBoolean("danmaku", v).apply()
