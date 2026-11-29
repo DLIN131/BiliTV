@@ -6,6 +6,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import com.bilitv.app.Prefs
 import com.bilitv.app.net.Http
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -37,7 +38,7 @@ object MediaNet {
         "upos-sz-mirrorcosov.bilivideo.com",
     )
 
-    /** 探測線路用：只抓 2 個 byte，幾秒內沒回應就當作連不上 */
+    /** 探測線路用：幾秒內讀不到資料就當作連不上 */
     private val probeClient: OkHttpClient by lazy {
         Http.mediaClient.newBuilder().callTimeout(6, TimeUnit.SECONDS).build()
     }
@@ -69,35 +70,78 @@ object MediaNet {
         return null
     }
 
+    /** 探測時實際讀的資料量：只確認「能回應」不夠，有些節點握手成功但資料傳不出來 */
+    private const val PROBE_BYTES = 32 * 1024
+
+    /** 這次開 App 期間播放失敗過的節點，排到最後 */
+    private val badHosts = mutableSetOf<String>()
+
     private fun isPcdn(url: String) = url.contains("mcdn.bilivideo") || url.contains(".szbdyd.com")
 
     private fun host(url: String) = url.toHttpUrlOrNull()?.host ?: url
 
+    /** 播放器實際播放成功：記住這個節點，之後的影片優先用它 */
+    fun markGood(url: String) {
+        val h = url.toHttpUrlOrNull()?.host ?: return
+        badHosts -= h
+        if (!isPcdn(url) && Prefs.cdnHost != h) Prefs.cdnHost = h
+    }
+
+    /** 播放器用這個節點失敗：這次開 App 期間排到最後，也不再優先使用 */
+    fun markBad(url: String) {
+        val h = url.toHttpUrlOrNull()?.host ?: return
+        badHosts += h
+        if (Prefs.cdnHost == h) Prefs.cdnHost = ""
+    }
+
+    /** 播放錯誤是哪個網址造成的（拿不到就回傳 null） */
+    fun failedUrl(error: PlaybackException): String? {
+        var c: Throwable? = error.cause
+        while (c != null) {
+            if (c is HttpDataSource.HttpDataSourceException) return c.dataSpec.uri.toString()
+            c = c.cause
+        }
+        return null
+    }
+
     /**
      * 一個串流的所有候選線路，依偏好排序：
-     * API 給的一般節點 → 同路徑換到備用節點 → PCDN（常常很慢，放最後）。
+     * 上次播放成功的節點 → API 給的一般節點 → 同路徑換到備用節點 → PCDN（常常很慢）
+     * → 這次播放失敗過的節點。
      */
     fun candidates(urls: List<String>): List<String> {
         val (pcdn, normal) = urls.filter { it.isNotEmpty() }.partition(::isPcdn)
         val template = (normal + pcdn).firstNotNullOfOrNull { u ->
             u.toHttpUrlOrNull()?.takeIf { it.encodedPath.startsWith("/upgcxcode/") }
         }
-        val rewritten = template?.let { t ->
-            FALLBACK_HOSTS.map { h -> t.newBuilder().scheme("https").host(h).port(443).build().toString() }
-        }.orEmpty()
-        return (normal + rewritten + pcdn).distinctBy(::host)
+        fun onHost(h: String) = template?.newBuilder()?.scheme("https")?.host(h)?.port(443)?.build()?.toString()
+        val preferred = Prefs.cdnHost.takeIf { it.isNotEmpty() }?.let(::onHost)
+        val rewritten = FALLBACK_HOSTS.mapNotNull(::onHost)
+        val all = (listOfNotNull(preferred) + normal + rewritten + pcdn).distinctBy(::host)
+        val (bad, good) = all.partition { host(it) in badHosts }
+        return good + bad
     }
 
-    /** 試連一條線路，可以連就回傳 null，否則回傳原因 */
+    /**
+     * 試連一條線路，可以連就回傳 null，否則回傳原因。
+     * 送出和播放器完全相同的請求（不帶 Range、不壓縮），並實際讀一段資料。
+     */
     suspend fun probe(url: String, referer: String): String? = withContext(Dispatchers.IO) {
         try {
             val req = Request.Builder().url(url)
                 .header("User-Agent", Http.UA)
                 .header("Referer", referer)
-                .header("Range", "bytes=0-1")
+                .header("Accept-Encoding", "identity")
                 .build()
             probeClient.newCall(req).execute().use { r ->
-                if (r.code in 200..299) null else "HTTP ${r.code}（${host(url)}）"
+                if (r.code !in 200..299) return@use "HTTP ${r.code}（${host(url)}）"
+                val source = r.body?.source() ?: return@use "沒有資料（${host(url)}）"
+                // 檔案比 PROBE_BYTES 小也算成功
+                if (!source.request(PROBE_BYTES.toLong()) && source.buffer.size == 0L) {
+                    "沒有資料（${host(url)}）"
+                } else {
+                    null
+                }
             }
         } catch (e: CancellationException) {
             throw e

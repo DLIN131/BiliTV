@@ -108,6 +108,11 @@ class PlayerActivity : ComponentActivity() {
 
         override fun onPlaybackStateChanged(state: Int) {
             ui.buffering = state == Player.STATE_BUFFERING
+            if (state == Player.STATE_READY) {
+                // 真的播得起來才記住這個節點
+                currentLine(videoLines)?.let(MediaNet::markGood)
+                currentLine(audioLines)?.let(MediaNet::markGood)
+            }
             if (state == Player.STATE_ENDED) onEnded()
         }
 
@@ -115,6 +120,7 @@ class PlayerActivity : ComponentActivity() {
             val reason = MediaNet.describe(error)
             val position = player.currentPosition
             if (MediaNet.isNetworkError(error)) {
+                (MediaNet.failedUrl(error) ?: currentLine(videoLines))?.let(MediaNet::markBad)
                 // 1) 換同一串流的下一條線路（例如 CDN 節點回 403/503）
                 if (urlAttempt < lineCount() - 1 && urlAttempt < MAX_URL_ATTEMPTS) {
                     urlAttempt++
@@ -339,12 +345,16 @@ class PlayerActivity : ComponentActivity() {
         vLines.error?.let { "影像：$it" } ?: aLines?.error?.let { "音訊：$it" }
     }
 
+    /** 這個串流目前用的線路 */
+    private fun currentLine(lines: List<String>): String? =
+        if (lines.isEmpty()) null else lines[urlAttempt % lines.size]
+
     private fun buildSource(): MediaSource {
-        if (videoLines.isEmpty()) throw IOException("沒有可用的播放地址")
+        val video = currentLine(videoLines) ?: throw IOException("沒有可用的播放地址")
         val factory = ProgressiveMediaSource.Factory(dataSourceFactory)
-        val videoSource = factory.createMediaSource(MediaItem.fromUri(videoLines[urlAttempt % videoLines.size]))
-        if (audioLines.isEmpty()) return videoSource
-        val audioSource = factory.createMediaSource(MediaItem.fromUri(audioLines[urlAttempt % audioLines.size]))
+        val videoSource = factory.createMediaSource(MediaItem.fromUri(video))
+        val audio = currentLine(audioLines) ?: return videoSource
+        val audioSource = factory.createMediaSource(MediaItem.fromUri(audio))
         return MergingMediaSource(videoSource, audioSource)
     }
 
